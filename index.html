@@ -6598,13 +6598,17 @@ function* scouts(cols, rows) {
 //   { type: "look", k }        slice k is in view now
 //   { type: "form", k }        the steps slice k forms in
 //   { type: "raw", rec }       the raw data of this scan
-// Out, through post(message, buffers): "slice", "forming", "raw", "scouts".
+//   { type: "older", rec, todo }   a scan from before is in view and never got these
+//                              slices (rec null: it is out of view again)
+// Out, through post(message, buffers): "slice", "forming", "raw", "scouts". A slice that was
+// sent counts as made and is not sent again until it is needed for other settings.
 const RAW = { cols: 512, rows: 160, coarse: 8 };
 const SCOUT = { cols: 128, rows: 120 };
 function server(post) {
   const sums = []; // line sums by slice, kept for good
   const made = []; // key of the last picture of each slice
   let rec = null;
+  let older = null; // { rec, todo }
   let look = 0;
   let form = -1;
   let rawRec = null;
@@ -6632,6 +6636,11 @@ function server(post) {
     if (form === k) form = -1;
     post({ type: "forming", k, key, steps: forming }, forming.map((s) => s.buffer));
   }
+  function* olderJob(from, k) {
+    const { hu } = yield* makeSlice(sums[k], from.rec, k, false);
+    from.todo = from.todo.filter((j) => j !== k);
+    post({ type: "slice", older: true, k, key: sliceKey(from.rec, k), rec: from.rec, hu }, [hu.buffer]);
+  }
   function* rawJob(key) {
     const raw = rawData(nearestSums, rawRec, RAW.cols, RAW.rows);
     rawMade = key;
@@ -6652,6 +6661,12 @@ function server(post) {
     jobIsPicture = false;
     const n = rec ? planesOf(rec) : 0;
     const due = (k) => k < n && made[k] !== sliceKey(rec, k);
+    if (older && older.todo.length) {
+      const k = older.todo.reduce((a, b) => (Math.abs(b - look) < Math.abs(a - look) ? b : a));
+      if (!sums[k]) return sumsJob(k);
+      jobIsPicture = true;
+      return olderJob(older, k);
+    }
     if (due(look) || (form === look && look < n)) return picture(look, true);
     if (form >= 0 && form < n) return picture(form, true);
     form = -1;
@@ -6673,11 +6688,13 @@ function server(post) {
     on(m) {
       if (m.type === "scan") {
         rec = m.rec;
+        older = null;
         look = m.k;
         if (jobIsPicture) job = null; // a picture for the old settings
       } else if (m.type === "look") look = m.k;
       else if (m.type === "form") form = m.k;
       else if (m.type === "raw") rawRec = m.rec;
+      else if (m.type === "older") older = m.rec && { rec: m.rec, todo: m.todo };
     },
     // Works for about ms milliseconds; true while there is more to do.
     run(ms) {
@@ -6857,10 +6874,11 @@ function ctImages(panel) {
 
   // What was scanned, and its slices. A slice of the scan before stays in the stack
   // until its successor is made, so the picture never goes blank.
-  const now = { rec: null, share: 1, dlp: null, limit: 0, stack: [] }; // stack: { key, hu, noise }
+  const now = { rec: null, share: 1, dlp: null, limit: 0, stack: [] }; // stack: { key, rec, hu, noise }
   let before = null;
-  let behind = null; // what a scout took the place of: { now, before }
+  let behind = null; // while a scout is in view, what it took the place of: { now, before }
   let which = "now";
+  let told = ""; // which slice the words are about, "" for none
   let k = 28; // the slice in view: the heart
   let tilt = 0;
   let win = "soft";
@@ -6880,7 +6898,12 @@ function ctImages(panel) {
   const queue = pictureQueue((m) => {
     if (m.type === "slice") {
       made++;
-      now.stack[m.k] = { key: m.key, hu: m.hu, noise: E.stats(m.hu, E.spotAt(m.k)).sd };
+      const s = { key: m.key, rec: m.rec, hu: m.hu, noise: E.stats(m.hu, E.spotAt(m.k)).sd };
+      // The queue won't send it again. So it is kept here even when the settings changed on
+      // its way, and in the scan it was made for, if that is out of view now. One made for
+      // the scan before only fills a gap.
+      if (!m.older || !now.stack[m.k]) now.stack[m.k] = s;
+      for (const v of [before, behind && behind.now]) if (v && m.key === E.sliceKey(v.rec, m.k)) v.stack[m.k] = s;
     } else if (m.type === "forming") forming = m;
     else if (m.type === "raw") takeRaw(m);
     else if (m.type === "scouts") takeScouts(m);
@@ -6898,7 +6921,8 @@ function ctImages(panel) {
     const same = now.rec && limit === now.limit && JSON.stringify(rec) === JSON.stringify(now.rec);
     if (same && until === now.share) return;
     if (!same) {
-      if (rec.mode === "scout" && now.rec && now.rec.mode !== "scout") behind = { now: { ...now, stack: now.stack.slice() }, before };
+      if (rec.mode !== "scout") behind = null;
+      else if (now.rec && now.rec.mode !== "scout") behind = { now: { ...now, stack: now.stack.slice() }, before };
       if (now.rec && now.limit && fresh(now, Math.min(k, now.limit - 1))) before = { ...now, stack: now.stack.map((s, j) => (fresh(now, j) ? s : undefined)) };
       const planes = E.planesOf(rec);
       if (planes && k >= planes) k = planes >> 1; // an axial scan is shorter
@@ -6914,6 +6938,7 @@ function ctImages(panel) {
     if (!behind) return;
     Object.assign(now, behind.now);
     before = behind.before;
+    behind = null; // its slices are those of now again
     which = "now";
     queue.send({ type: "scan", rec: now.rec, k });
     measure(now.rec);
@@ -6980,9 +7005,10 @@ function ctImages(panel) {
     pen.putImageData(image, 0, 0);
   }
   const degrees = (v) => `${v > 0 ? "+" : ""}${v}°`;
-  // The step a slice has got to while it is reconstructed, or -1.
+  // The step a slice has got to while it is reconstructed, or -1. Only then: at.recon is 0
+  // again from the next standby on, and the finished picture stays until its successor forms.
   function step() {
-    if (!watching || which !== "now" || tilt || at.recon >= 1 || !forming || forming.k !== k || forming.key !== E.sliceKey(now.rec, k)) return -1;
+    if (at.phase !== "recon" || !watching || which !== "now" || tilt || at.recon >= 1 || !forming || forming.k !== k || forming.key !== E.sliceKey(now.rec, k)) return -1;
     return Math.min(forming.steps.length - 1, Math.floor(at.recon * forming.steps.length));
   }
   function draw() {
@@ -7006,11 +7032,19 @@ function ctImages(panel) {
     const planes = E.planesOf(v.rec);
     put("where", flat ? "FRONT SCOUT" : `SLICE ${k + 1}/${planes}${tilt ? `\nTILT ${degrees(tilt)}` : ""}`);
     put("window", flat ? "" : `W${E.WINDOWS[win][0]} L${String(E.WINDOWS[win][1]).replace("-", "−")}`);
-    put("noise", !slice ? "" : part >= 0 ? `RECON ${Math.round(at.recon * 100)} %` : tilt ? "" : `NOISE ±${slice.noise.toFixed(0)} HU`);
     put("message", flat || slice ? "" : k < v.limit || !planes ? "RECONSTRUCTING" : "NOT SCANNED");
-    put("facts", [v.rec.mode.toUpperCase(), `${v.rec.kv} kV`, `${v.rec.ma} mA`, v.rec.mode === "helical" ? `PITCH ${M.pitchText(v.rec.pitch)}` : "", `${M.doseOf(v.rec).ctdi.toFixed(1)} mGy`].filter(Boolean).join("\n"));
-    put("note", explain(v, slice, part));
-    dose.show(costs(v), v === now ? costs(before) : costs(now));
+    // Until its successor is made, a slice of the scan before stays, and the words and
+    // meters with it: with the new settings they would compare a picture with itself.
+    // Where they were about something else, it gets words of its own.
+    const about = slice && part < 0 && !at.off ? [which, k, tilt, slice.key].join(" ") : "";
+    if (!slice || part >= 0 || at.off || fresh(v, k)) {
+      tell(v.rec, slice, part, planes, explain(v, slice, part));
+      dose.show(costs(v), v === now ? costs(before) : costs(now));
+    } else if (about !== told) {
+      tell(slice.rec, slice, part, planes, FIRST);
+      dose.show({ rec: slice.rec, share: 1, dlp: null, noise: slice.noise }, null);
+    }
+    told = about;
     put("off", at.off);
     says.off.hidden = !at.off;
     const spot = E.spotAt(k);
@@ -7030,7 +7064,14 @@ function ctImages(panel) {
     if (tiltOut.textContent !== degrees(tilt)) tiltOut.textContent = degrees(tilt);
     for (const b of whichButtons) if (b.dataset.which === "before") b.disabled = !before;
     press(whichButtons, "which", which);
-    const label = flat ? "Simulated front scout of the chest" : slice ? `Simulated slice ${k + 1} of ${planes} at ${v.rec.kv} kV${tilt ? `, tilted ${degrees(tilt)}` : `, noise ${slice.noise.toFixed(0)} Hounsfield units`}` : "No slice here";
+  }
+  // The words on the picture and under it.
+  const FIRST = "The slice in view is reconstructed first, then the rest of the stack.";
+  function tell(rec, slice, part, planes, note) {
+    put("noise", !slice ? "" : part >= 0 ? `RECON ${Math.round(at.recon * 100)} %` : tilt ? "" : `NOISE ±${slice.noise.toFixed(0)} HU`);
+    put("facts", [rec.mode.toUpperCase(), `${rec.kv} kV`, `${rec.ma} mA`, rec.mode === "helical" ? `PITCH ${M.pitchText(rec.pitch)}` : "", `${M.doseOf(rec).ctdi.toFixed(1)} mGy`].filter(Boolean).join("\n"));
+    put("note", note);
+    const label = rec.mode === "scout" ? "Simulated front scout of the chest" : slice ? `Simulated slice ${k + 1} of ${planes} at ${rec.kv} kV${tilt ? `, tilted ${degrees(tilt)}` : `, noise ${slice.noise.toFixed(0)} Hounsfield units`}` : "No slice here";
     attr(view, "aria-label", label);
   }
   // A scan as the dose block wants it, with the noise of the slice in view.
@@ -7057,7 +7098,7 @@ function ctImages(panel) {
     if (at.off) return "The host PC makes these pictures and keeps them, and it is off now. They come back when it has started.";
     if (rec.mode === "scout") return "A scout is one flat shadow picture: the tube stands still while the table moves. The operator marks the scan range on it.";
     if (k >= v.limit) return v.limit < E.planesOf(rec) ? `Not scanned: the scan stopped ${v.limit ? `after slice ${v.limit}` : "before its first slice was complete"}.` : "Not scanned: four axial turns cover 80 mm. A helical scan covers 200 mm.";
-    if (!slice) return "The slice in view is reconstructed first, then the rest of the stack.";
+    if (!slice) return FIRST;
     if (part >= 0) return "Reconstruction: each view is smeared back across the picture, along the way its X-rays came. With enough views the chest appears.";
     const noise = `±${slice.noise.toFixed(0)} HU`;
     if (v === before) return `The scan before: ${rec.kv} kV, ${rec.ma} mA${rec.mode === "helical" ? `, pitch ${M.pitchText(rec.pitch)}` : ", axial"}. Noise here ${noise}.`;
@@ -7113,6 +7154,10 @@ function ctImages(panel) {
   for (const b of whichButtons)
     b.addEventListener("click", () => {
       which = b.dataset.which;
+      // The scan before may lack slices, when the settings changed again before they
+      // were made. In view, it gets them.
+      const todo = which === "before" ? Array.from({ length: before.limit }, (_, j) => j).filter((j) => !before.stack[j]) : [];
+      queue.send({ type: "older", rec: todo.length ? before.rec : null, todo });
       draw();
     });
   for (const b of winButtons)
@@ -7168,6 +7213,7 @@ function ctImages(panel) {
   function newPatient() {
     before = null;
     which = "now";
+    queue.send({ type: "older", rec: null, todo: [] });
     dose.newPatient(now);
     draw();
   }
