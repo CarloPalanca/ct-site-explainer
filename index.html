@@ -8448,7 +8448,17 @@ function ctCases(card, site) {
     return others.find((i) => !over.includes(i)) ?? others[0];
   };
 
-  const on = (id, does) => act[id].addEventListener("click", does);
+  // The second tap of a double tap doesn't count: it would land on whatever button took the
+  // first one's place, and the coloured card would be gone before anyone saw it. (A click from
+  // the keyboard has no detail and lands nowhere else. The events' own times are wrong in some
+  // browsers, and every button would go dead there.)
+  let settled = -SLIP; // ms: when the last tap had done its work
+  const on = (id, does) =>
+    act[id].addEventListener("click", (e) => {
+      if (e.detail && performance.now() - settled < SLIP) return;
+      does();
+      if (e.detail) settled = performance.now();
+    });
   on("case-open", () => {
     site.open("start");
     (search ? says.complaint : pick).focus({ preventScroll: true });
